@@ -87,6 +87,12 @@ export async function openApp(page, app, version, opts = {}) {
 
   await page.clock.setFixedTime(FIXED_TIME);
   await page.addInitScript(telegramStub(version));
+  // v0.62.997 — the Cuisine app's one-off "Rating set to Good+ 3.7" intro for a first visit shows inside the loading
+  // overlay when a search is already running as it arrives, and as a bottom toast for 7 s when not. Measured 30-11 '26:
+  // once Cuisine stopped reading the phone at launch, that order varied between runs (3 of 24 Cuisine pictures in four
+  // runs caught the toast). The pictures are of a returning reader's first screen, so the intro is marked as seen;
+  // none of the 30 committed baselines shows it, so none changes.
+  await page.addInitScript(() => { try { localStorage.setItem('gia.rating.introSeen', '1'); } catch { /* no storage */ } });
   if (opts.initScript) await page.addInitScript(opts.initScript);
   const extraRoutes = Array.isArray(opts.routes) ? opts.routes : [];
   await page.route('**/*', async (route) => {
