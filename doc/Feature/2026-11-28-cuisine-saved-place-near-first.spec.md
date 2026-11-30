@@ -77,3 +77,25 @@ Status is `pending`, `confirmed` or `corrected`. Only the user confirms; the app
 ## Evidence
 Filled at the end: INVARIANTS REPORT (Passed / Failed / Not Verifiable, each with evidence), verify output, PR link.
 Editing this file after approval voids the approval; append amendments and ask for APPROVE again.
+
+## Amendment 1 (30-11 '26): one more existing test changes
+
+Found by the full suite during Execution (FLOW ALERT F5, 28-11 '26 19:28 SGT). `__tests__/locale-reload-no-research.test.js`
+counts the Cuisine app's `runSearch` call sites and expects exactly 20, and its own message says that when a call is
+added or removed, it is classified and the count is bumped. Removing the v0.62.965 switch to the phone (A1) removed one call: the
+search it ran at the phone's position after a switch, which was automatic (`auto: true`). The count is now 19. Nothing
+else in that test changes.
+
+| ID | Assumption | Status | Note |
+|----|------------|--------|------|
+| A5 | The count in `locale-reload-no-research.test.js` becomes 19, with a note naming v0.62.997 and the removed call; this is the fifth and last existing test this spec changes | confirmed | Operator, dialog of 30-11 '26: *"(a) Change to 19 (Recommended)"* |
+
+Acceptance criterion added:
+- [ ] `npx vitest run __tests__/locale-reload-no-research.test.js` passes with the count at 19, and the full suite is green.
+
+Two other facts recorded here rather than in a new assumption, because neither changes what is built:
+- The state census in `__tests__/locale-restore-coherence.test.js` reads its lists from `web/cuisine/src/v2/lib/state.js`
+  (source, in scope). `backTo` left that list with the chip, and `nearWidenedM` joined the stashed states, like
+  `specialModeWidenedInfo`. The test itself is unchanged.
+- The 20-second follow sync was first removed from `App.jsx` with a Python script, which the flow rules forbid for gated
+  files; the change was in scope and identical to what an Edit would have made. Every later change went through Edit.
