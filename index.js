@@ -17660,17 +17660,20 @@ async function cacheBotUsername() {
         } catch (err) {
           console.warn('[Cuisine-Search] geo-scope pass failed (keeping unscoped pool):', err.message);
         }
-        if (filters.openNow) venues = venues.filter((v) => v.openNow !== false);
+        // v0.62.997, Codex P1 on #1942 — open now, price, home-based and pet-friendly are ONE set of checks
+        // (cuisine-near-first.activeFilterPredicates), applied here and to the places the near-first widening
+        // adds, so a widened place cannot skip a filter the first search enforces. Moved unchanged in meaning.
+        const activeChecks = nearFirst.activeFilterPredicates(filters, { priceTierFromRange: require('./currency-format').priceTierFromRange });
+        const activeCheck = (name) => {
+          const c = activeChecks.find((x) => x.name === name);
+          return c ? c.test : () => true;
+        };
+        if (filters.openNow) venues = venues.filter(activeCheck('openNow'));
         if (filters.prices?.length) {
-          const allowed = new Set(filters.prices.map((p) => p.length));
-          venues = venues.filter((v) => {
-            // v0.62.x — filter on the MONEY shown (priceRange → tier); fall back
-            // to Google price_level; drop venues with NO price signal when a
-            // price filter is active (was: null always passed → "$100 under $").
-            const tier = require('./currency-format').priceTierFromRange(v.priceRange)
-              ?? (Number.isFinite(v.priceLevel) ? v.priceLevel : null);
-            return tier != null && allowed.has(tier);
-          });
+          // v0.62.x — filter on the MONEY shown (priceRange → tier); fall back
+          // to Google price_level; drop venues with NO price signal when a
+          // price filter is active (was: null always passed → "$100 under $").
+          venues = venues.filter(activeCheck('prices'));
         }
         // v0.57.16: "Home-based" filter — heuristic for HDB / condo
         // home-kitchens and takeaway-only operators that show up on
@@ -17688,14 +17691,8 @@ async function cacheBotUsername() {
           // and meal_takeaway / meal_delivery primary types. Order
           // matters for human readability but `.test` is OR so
           // ordering doesn't affect match outcome.
-          const HBB_PATTERNS = /\bprivate dining\b|\bhome[-\s]?cook(ed|ing)?\b|\bhome[-\s]?based\b|\bhome[-\s]?meal(s)?\b|\bhouse[-\s]?based\b|\bblk\s*\d|#\d{2,3}-\d{2,3}|\bhdb\b/i;
-          const HBB_TYPES = new Set(['meal_takeaway', 'meal_delivery']);
-          venues = venues.filter((v) => {
-            if (HBB_TYPES.has(v.primaryType)) return true;
-            const haystack = `${v.name || ''} ${v.area || ''}`;
-            if (HBB_PATTERNS.test(haystack)) return true;
-            return false;
-          });
+          // v0.62.997 — the patterns and types now live in cuisine-near-first.js (HBB_PATTERNS, HBB_TYPES).
+          venues = venues.filter(activeCheck('homeBased'));
         }
         // v0.61.349 — the "New" pill now uses /hidden's review-time
         // refute instead of the v0.57.6 ≤150-review proxy (operator:
@@ -17765,12 +17762,9 @@ async function cacheBotUsername() {
         // venues), but only allowsDogs=true OR name-signal venues
         // pass this post-filter.
         if (filters.petFriendly && venues.length > 0) {
-          const PET_NAME_RX = /\bpet[-\s]?friendly\b|\bdog[-\s]?friendly\b|\bpet[-\s]?allowed\b|\bpets?\s+welcome\b|\bdogs?\s+welcome\b/i;
+          // v0.62.997 — the name pattern now lives in cuisine-near-first.js (PET_NAME_RX).
           const before = venues.length;
-          venues = venues.filter((v) =>
-            v.allowsDogs === true ||
-            PET_NAME_RX.test(v.name || '')
-          );
+          venues = venues.filter(activeCheck('petFriendly'));
           const flagged = venues.filter((v) => v.allowsDogs === true).length;
           const named = venues.length - flagged;
           console.log(`[Cuisine-Search] petFriendly strict (v0.60.179): kept ${venues.length}/${before} (allowsDogs=true: ${flagged}, pet-friendly-named: ${named})`);
@@ -18001,11 +17995,34 @@ async function cacheBotUsername() {
               lang: csLang,
               existingPlaceIds: [...venues.map((v) => v && v.placeId).filter(Boolean), ...seen, ...sessionSeen],
               discoverFn: (opts) => pipeline.discover({ ...opts, redis, maxResults: 30, maxPages: 3, expandSingaporean: !skipExpand }),
-              prepare: (list) => {
-                let kept = list.filter(vfNear.passesVenueFilter);
+              // v0.62.997, Codex P1 on #1942 — a widened place passes every filter the first search applies to its
+              // own pool: the shared yes/no checks, the cuisine match for gated cuisines, the cross-border scope
+              // (with NO never-empty fall-back, so a step that scopes to nothing adds nothing), and the "new" rule
+              // (all of a step's places are dropped when none is provably new). Then the venue filter, the rating
+              // floor and the seen sets, as before.
+              prepare: async (list) => {
+                let kept = list.filter((v) => activeChecks.every((c) => c.test(v)));
+                if (allSelectedAreGated && gatedNames.length) kept = kept.filter((v) => venueMatchesAnyCuisine(v, gatedNames));
+                if (kept.length) {
+                  const scopedNear = await require('./cuisine-geo-scope').scopeVenuesByRegion({
+                    venues: kept, isJB, isOther, lat, lng,
+                    anchorCap, searchRadius: nearCeilingM,
+                    locationMode: require('./location-mode'),
+                    demoteNeverEmpty: (keptNear) => keptNear,
+                  });
+                  kept = scopedNear.venues || [];
+                }
+                if (filters.newlyOpened && kept.length) {
+                  const { applyNewnessRule } = require('./newness-filter');
+                  const nw = await applyNewnessRule(kept, { redis });
+                  kept = nw.noProvenNew ? [] : nw.venues;
+                }
+                kept = kept.filter(vfNear.passesVenueFilter);
                 if (!durianSoftRating) kept = vfNear.applyRatingFloor(kept, nearFloorOpts);
                 return kept.filter((v) => v.placeId && !seen.has(v.placeId) && !sessionSeen.has(v.placeId));
               },
+              // Codex P2 on #1942 — the widening stops when the route's 14-second widening budget runs out.
+              timeLeftMs: () => 14000 - _elapsed(),
             });
             for (const v of nr.venues) { venues.push(v); unseenInCriteria.push(v); trulyUnseen.push(v); }
             if (!skipCacheForShuffle) trulyUnseen.sort((a, b) => (a.distanceM || 0) - (b.distanceM || 0));
