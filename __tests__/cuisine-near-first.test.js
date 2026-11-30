@@ -158,6 +158,84 @@ describe('widenNear', () => {
   });
 });
 
+// v0.62.997 — the Codex review of #1942 (30-11 '26), both findings verified against the code before fixing:
+// P1, widened places skipped the open-now, price, home-based, new and pet-friendly filters (and the cuisine match and
+// the cross-border scope) that the first search applies; P2, the three widening searches had no time limit between
+// steps, so a slow area could run the request into its 20-second deadline and return an empty degraded page.
+describe('the active filters are one set of checks, shared by the first search and the widening (Codex P1)', () => {
+  const PRICE = (range) => ({ '$': 1, '$$': 2, '$$$': 3 }[range] ?? null);
+  const preds = (filters) => nf.activeFilterPredicates(filters, { priceTierFromRange: PRICE });
+  const pass = (filters, v) => preds(filters).every((p) => p.test(v));
+
+  it('no filter on: there are no checks', () => {
+    expect(preds({}).length).toBe(0);
+  });
+  it('open now: a place Google marks closed is dropped; unknown passes, as in the first search', () => {
+    expect(pass({ openNow: true }, { openNow: false })).toBe(false);
+    expect(pass({ openNow: true }, { openNow: true })).toBe(true);
+    expect(pass({ openNow: true }, {})).toBe(true);
+  });
+  it('price: the tier shown decides, Google\'s level is the fallback, and no price signal is dropped', () => {
+    expect(pass({ prices: ['$$'] }, { priceRange: '$$' })).toBe(true);
+    expect(pass({ prices: ['$$'] }, { priceRange: '$$$' })).toBe(false);
+    expect(pass({ prices: ['$'] }, { priceLevel: 1 })).toBe(true);
+    expect(pass({ prices: ['$'] }, {})).toBe(false);
+  });
+  it('home-based: a takeaway type or a home-kitchen signal in the name or area passes; a restaurant does not', () => {
+    expect(pass({ homeBased: true }, { primaryType: 'meal_takeaway', name: 'X' })).toBe(true);
+    expect(pass({ homeBased: true }, { name: 'Ah Ma Home Cooked' })).toBe(true);
+    expect(pass({ homeBased: true }, { name: 'Plain Restaurant', area: 'Orchard Rd' })).toBe(false);
+  });
+  it('pet-friendly: allowsDogs or a pet-friendly name passes; anything else is dropped', () => {
+    expect(pass({ petFriendly: true }, { allowsDogs: true, name: 'A' })).toBe(true);
+    expect(pass({ petFriendly: true }, { name: 'Dog-Friendly Cafe' })).toBe(true);
+    expect(pass({ petFriendly: true }, { name: 'Plain Cafe' })).toBe(false);
+  });
+  it('several filters on: a place must pass all of them', () => {
+    expect(pass({ openNow: true, prices: ['$'] }, { openNow: true, priceRange: '$$' })).toBe(false);
+    expect(pass({ openNow: true, prices: ['$'] }, { openNow: true, priceRange: '$' })).toBe(true);
+  });
+});
+
+describe('widening awaits an async filter, and keeps to a time limit (Codex P1, P2)', () => {
+  const base = { center: CENTRE, startM: 2000, ceilingM: 20000, seeds: [], regionCode: 'SG', lang: 'en' };
+
+  it('an async filter is awaited, so a check that needs a lookup (the "new" rule) can run on widened places', async () => {
+    const discoverFn = fakeDiscover({ 5000: [north(3, 'keep'), north(4, 'drop')] });
+    const r = await nf.widenNear({
+      ...base, have: 5, discoverFn,
+      prepare: async (list) => { await new Promise((ok) => setTimeout(ok, 5)); return list.filter((v) => v.placeId === 'keep'); },
+    });
+    expect(r.venues.map((v) => v.placeId)).toEqual(['keep']);
+  });
+
+  it('no time left before a step: no search is made at all', async () => {
+    const discoverFn = fakeDiscover({});
+    const r = await nf.widenNear({ ...base, have: 0, discoverFn, timeLeftMs: () => 500 });
+    expect(discoverFn.calls.length).toBe(0);
+    expect(r).toMatchObject({ fetches: 0, widened: false, stoppedForTime: true });
+  });
+
+  it('time runs out after the first step: it stops there and keeps what it found', async () => {
+    let left = 10000;
+    const discoverFn = fakeDiscover({ 5000: [north(3, 'a')] });
+    const timed = async (opts) => { const out = await discoverFn(opts); left = 1000; return out; };
+    const r = await nf.widenNear({ ...base, have: 0, discoverFn: timed, timeLeftMs: () => left });
+    expect(discoverFn.calls.map((c) => c.radius)).toEqual([5000]);
+    expect(r.venues.map((v) => v.placeId)).toEqual(['a']);
+    expect(r).toMatchObject({ finalRadiusM: 5000, stoppedForTime: true });
+  });
+
+  it('a search slower than the time left is abandoned: the step adds nothing and widening stops', async () => {
+    const slow = () => new Promise((ok) => setTimeout(() => ok([north(3, 'late')]), 400));
+    // 1,550 ms left and a 1,500 ms reserve: the search gets 50 ms, then is abandoned.
+    const r = await nf.widenNear({ ...base, have: 0, discoverFn: slow, timeLeftMs: () => 1550 });
+    expect(r.venues).toEqual([]);
+    expect(r.stoppedForTime).toBe(true);
+    expect(r.fetches).toBe(1);
+  });
+});
+
 describe('the search route uses it', () => {
   // Comments masked, so a sentence about the code cannot satisfy an assertion about the code.
   const src = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
@@ -181,5 +259,27 @@ describe('the search route uses it', () => {
   it('tells the client the radius and whether it widened', () => {
     expect(src).toMatch(/payload\.nearRadiusM = nearRadiusM/);
     expect(src).toMatch(/if \(nearWidenedToM\) payload\.nearWidenedToM = nearWidenedToM/);
+  });
+  // Codex P1: the first search and the widening apply the SAME active-filter checks, built once.
+  it('the first search filters with the shared checks (open now, price, home-based, pet-friendly)', () => {
+    expect(src).toMatch(/const activeChecks = nearFirst\.activeFilterPredicates\(filters, \{ priceTierFromRange: require\('\.\/currency-format'\)\.priceTierFromRange \}\);/);
+    for (const name of ['openNow', 'prices', 'homeBased', 'petFriendly']) {
+      expect(src).toMatch(new RegExp(`venues = venues\\.filter\\(activeCheck\\('${name}'\\)\\)`));
+    }
+    expect(src).not.toMatch(/const HBB_PATTERNS = /);
+    expect(src).not.toMatch(/const PET_NAME_RX = /);
+  });
+  it('widened places pass the shared checks, the cuisine match, the cross-border scope with no fall-back, and the new rule', () => {
+    const block = src.slice(src.indexOf('if (nearActive && trulyUnseen.length < nearFirst.NEAR_MIN'), src.indexOf('if (!nearActive && !skipCacheForShuffle'));
+    expect(block.length).toBeGreaterThan(200);
+    expect(block).toMatch(/activeChecks\.every\(\(c\) => c\.test\(v\)\)/);
+    expect(block).toMatch(/venueMatchesAnyCuisine\(v, gatedNames\)/);
+    expect(block).toMatch(/scopeVenuesByRegion\(\{[^}]*demoteNeverEmpty: \(keptNear\) => keptNear/s);
+    expect(block).toMatch(/if \(filters\.newlyOpened && kept\.length\)/);
+    expect(block).toMatch(/applyNewnessRule\(kept, \{ redis \}\)/);
+  });
+  // Codex P2: the widening is bounded by what is left of the route's budget.
+  it('the widening is given the time left before the route\'s 14-second widening budget', () => {
+    expect(src).toMatch(/timeLeftMs: \(\) => 14000 - _elapsed\(\)/);
   });
 });
