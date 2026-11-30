@@ -95,9 +95,11 @@ async function widenNear({
   existingPlaceIds = [],
   discoverFn,
   prepare = (list) => list,
+  // v0.62.997, Codex P2 on #1942: how many milliseconds the request may still spend widening. Unlimited when absent.
+  timeLeftMs = () => Infinity,
   logger = console,
 } = {}) {
-  const result = { venues: [], finalRadiusM: startM, widened: false, fetches: 0 };
+  const result = { venues: [], finalRadiusM: startM, widened: false, fetches: 0, stoppedForTime: false };
   if (typeof discoverFn !== 'function') return result;
   if (!center || !Number.isFinite(center.lat) || !Number.isFinite(center.lng)) return result;
   let held = Number.isFinite(have) ? have : 0;
@@ -107,20 +109,35 @@ async function widenNear({
   const cuisines = Array.isArray(seeds) ? seeds.filter(Boolean) : [];
   for (const step of stepsFor(startM, ceilingM)) {
     if (held >= min || result.fetches >= NEAR_MAX_FETCHES) break;
+    // Codex P2: check the time before each step, and give the step's search only what is left above the reserve
+    // kept for filtering and for answering. A search that does not finish in time is abandoned: its step adds
+    // nothing, widening stops, and the places already found are answered with.
+    const budget = timeLeftMs() - NEAR_TIME_RESERVE_MS;
+    if (!(budget > 0)) { result.stoppedForTime = true; break; }
     let raw = [];
+    let timedOut = false;
     try {
-      const r = await discoverFn({ lat: center.lat, lng: center.lng, radius: step, cuisines, regionCode, lang });
-      raw = Array.isArray(r) ? r : ((r && r.venues) || []);
+      const search = discoverFn({ lat: center.lat, lng: center.lng, radius: step, cuisines, regionCode, lang });
+      const r = Number.isFinite(budget)
+        ? await Promise.race([search, new Promise((ok) => { const t = setTimeout(() => { timedOut = true; ok(null); }, budget); if (t.unref) t.unref(); })])
+        : await search;
+      if (!timedOut) raw = Array.isArray(r) ? r : ((r && r.venues) || []);
     } catch (err) {
       if (logger && typeof logger.warn === 'function') logger.warn(`[Cuisine-Search] D797 near-first ${step}m search failed: ${err && err.message}`);
     }
     result.fetches += 1;
+    if (timedOut) {
+      result.stoppedForTime = true;
+      if (logger && typeof logger.warn === 'function') logger.warn(`[Cuisine-Search] D797 near-first ${step}m search abandoned after ${Math.round(budget)}ms (time budget)`);
+      break;
+    }
     result.finalRadiusM = step;
     result.widened = true;
     // A place outside this step's circle is not kept now; it is not marked as held either, so a wider step can
     // still keep it.
     const inside = withinRadius(raw.filter((v) => v && v.placeId && !ids.has(v.placeId)), center, step);
-    let fresh = prepare(inside) || [];
+    // Codex P1: the caller's filter may be async (the "new" rule fetches reviews), so it is awaited.
+    let fresh = (await prepare(inside)) || [];
     for (const v of fresh) {
       if (!v || !v.placeId || ids.has(v.placeId)) continue;
       ids.add(v.placeId);
@@ -130,11 +147,54 @@ async function widenNear({
     if (logger && typeof logger.log === 'function') {
       logger.log(`[Cuisine-Search] D797 near-first widened to ${step}m: +${result.venues.length} so far, holding ${held}/${min}`);
     }
+    // Codex P2: the filter can take time too (the "new" rule); stop before another step if the budget is gone.
+    if (!(timeLeftMs() - NEAR_TIME_RESERVE_MS > 0) && held < min) { result.stoppedForTime = true; break; }
   }
   return result;
 }
 
+// v0.62.997, Codex P1 on #1942: the search filters that are a plain yes or no per place, as ONE set of checks that
+// both the first search (index.js /api/cuisine/search) and the near-first widening apply, so a widened place cannot
+// skip a filter the first search enforces. Moved from index.js unchanged in meaning: open now (a place Google marks
+// closed is dropped, unknown passes), price (the tier of the price shown, Google's level as the fallback, no signal
+// dropped), home-based (a takeaway or delivery type, or a home-kitchen signal in the name or area), pet-friendly
+// (allowsDogs, or a pet-friendly name). Returns [{ name, test }], one per filter that is on.
+const HBB_PATTERNS = /\bprivate dining\b|\bhome[-\s]?cook(ed|ing)?\b|\bhome[-\s]?based\b|\bhome[-\s]?meal(s)?\b|\bhouse[-\s]?based\b|\bblk\s*\d|#\d{2,3}-\d{2,3}|\bhdb\b/i;
+const HBB_TYPES = new Set(['meal_takeaway', 'meal_delivery']);
+const PET_NAME_RX = /\bpet[-\s]?friendly\b|\bdog[-\s]?friendly\b|\bpet[-\s]?allowed\b|\bpets?\s+welcome\b|\bdogs?\s+welcome\b/i;
+
+function activeFilterPredicates(filters = {}, { priceTierFromRange } = {}) {
+  const out = [];
+  const f = filters || {};
+  if (f.openNow) out.push({ name: 'openNow', test: (v) => v.openNow !== false });
+  if (Array.isArray(f.prices) && f.prices.length) {
+    const allowed = new Set(f.prices.map((p) => String(p).length));
+    const tierOf = typeof priceTierFromRange === 'function' ? priceTierFromRange : () => null;
+    out.push({
+      name: 'prices',
+      test: (v) => {
+        const tier = tierOf(v.priceRange) ?? (Number.isFinite(v.priceLevel) ? v.priceLevel : null);
+        return tier != null && allowed.has(tier);
+      },
+    });
+  }
+  if (f.homeBased) {
+    out.push({
+      name: 'homeBased',
+      test: (v) => HBB_TYPES.has(v.primaryType) || HBB_PATTERNS.test(`${v.name || ''} ${v.area || ''}`),
+    });
+  }
+  if (f.petFriendly) {
+    out.push({ name: 'petFriendly', test: (v) => v.allowsDogs === true || PET_NAME_RX.test(v.name || '') });
+  }
+  return out;
+}
+
+// Kept for filtering the last step's places and answering, so widening never eats the time the request needs to
+// return what it already has.
+const NEAR_TIME_RESERVE_MS = 1500;
+
 module.exports = {
-  NEAR_START_M, NEAR_STEPS_M, NEAR_MIN, NEAR_MAX_FETCHES,
-  nearFirstApplies, nearStartRadius, withinRadius, widenNear, stepsFor, haversineM,
+  NEAR_START_M, NEAR_STEPS_M, NEAR_MIN, NEAR_MAX_FETCHES, NEAR_TIME_RESERVE_MS,
+  nearFirstApplies, nearStartRadius, withinRadius, widenNear, stepsFor, haversineM, activeFilterPredicates,
 };
