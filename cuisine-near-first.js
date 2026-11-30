@@ -147,8 +147,8 @@ async function widenNear({
     if (logger && typeof logger.log === 'function') {
       logger.log(`[Cuisine-Search] D797 near-first widened to ${step}m: +${result.venues.length} so far, holding ${held}/${min}`);
     }
-    // Codex P2: the filter can take time too (the "new" rule); stop before another step if the budget is gone.
-    if (!(timeLeftMs() - NEAR_TIME_RESERVE_MS > 0) && held < min) { result.stoppedForTime = true; break; }
+    // The filter can take time too (the "new" rule). The check at the top of the next step covers that; a second
+    // check here stopped on the same condition and a mutation removing it survived (01-12 '26), so there is one.
   }
   return result;
 }
