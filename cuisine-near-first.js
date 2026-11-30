@@ -101,7 +101,8 @@ async function widenNear({
   if (typeof discoverFn !== 'function') return result;
   if (!center || !Number.isFinite(center.lat) || !Number.isFinite(center.lng)) return result;
   let held = Number.isFinite(have) ? have : 0;
-  if (held >= min) return result;
+  // One guard for "enough already": the loop's first line. A second early return here was redundant, and a mutation
+  // removing it survived (30-11 '26), which is how the duplicate was found.
   const ids = new Set((existingPlaceIds || []).filter(Boolean));
   const cuisines = Array.isArray(seeds) ? seeds.filter(Boolean) : [];
   for (const step of stepsFor(startM, ceilingM)) {

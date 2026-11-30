@@ -34,6 +34,14 @@ describe('constants and the start radius', () => {
     expect(nf.NEAR_MIN).toBe(6);
     expect(nf.NEAR_MAX_FETCHES).toBe(3);
   });
+  it('the steps can never outnumber the three-search cap, however wide the ceiling', () => {
+    // The cap in widenNear is unreachable while there are three steps (a mutation removing it survived, 30-11 '26);
+    // this pins the reason, so a fourth step added to NEAR_STEPS_M fails here instead of quietly lifting the cost bound.
+    for (const ceiling of [5000, 20000, 40000, 120000, Infinity]) {
+      expect(nf.stepsFor(2000, ceiling).length).toBeLessThanOrEqual(nf.NEAR_MAX_FETCHES);
+    }
+    expect(nf.NEAR_STEPS_M.length).toBeLessThanOrEqual(nf.NEAR_MAX_FETCHES);
+  });
   it('the start never exceeds the area the search used before', () => {
     expect(nf.nearStartRadius(20000)).toBe(2000);
     expect(nf.nearStartRadius(1500)).toBe(1500);
