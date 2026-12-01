@@ -135,7 +135,13 @@ const ERASURE_EXEMPT = Object.freeze({
   'chat-freetext:query': 'not-enumerable-by-chatid',
   'cuisine-request': 'holds-chatid-as-a-field-not-in-the-key',
   'buddy-intent': 'dead-code-no-writer',
-  'buddy-offer': 'dead-code-no-writer'
+  'buddy-offer': 'dead-code-no-writer',
+  // v0.62.998 — per-reader daily spending counters: `fr24:user:<hash>:<day>` (flight credits, fr24.js) and
+  // `placecard:reader:<hash>:<day>` (place cards, place-card.js). Kept because erasing them would reset that
+  // reader's daily limit. Each holds a number only, keyed by a 16-character hash of the Telegram user id, and
+  // expires within two days. Operator, 26-11 '26: "Keep, and list why".
+  'fr24:user': 'spending-limit-counter',
+  'placecard:reader': 'spending-limit-counter'
 });
 
 // Daily counters use the pattern `buddy-day:<chatId>:<YMD>` — many
