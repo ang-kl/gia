@@ -16481,6 +16481,26 @@ async function cacheBotUsername() {
         } catch (err) {
           console.warn('[Cuisine-TMA] place-anchor detection failed (non-fatal):', err.message);
         }
+        // v0.62.997 — near first (spec doc/Feature/2026-11-28-cuisine-saved-place-near-first.spec.md). An ordinary
+        // search from the set place starts 2 km around it; the radius computed above (region default, anchor cap,
+        // OTHER ceiling) becomes the ceiling the widening may reach and never passes. The operator's search from
+        // Pasir Panjang MRT on 28-11 '26 ran at 20 km and showed places 6 to 9 km away.
+        const nearFirst = require('./cuisine-near-first');
+        const nearCeilingM = searchRadius;
+        const nearActive = nearFirst.nearFirstApplies({
+          clientRadius,
+          placeAnchor: !!detectedPlaceAnchor,
+          specialMode,
+          widen: wantWiden,
+          michelin: (cuisines || []).some((s) => String(s || '').toLowerCase() === 'michelin'),
+        });
+        let nearRadiusM = null;
+        let nearWidenedToM = null;
+        if (nearActive) {
+          searchRadius = nearFirst.nearStartRadius(nearCeilingM);
+          nearRadiusM = searchRadius;
+          console.log(`[Cuisine-Search] D797 near-first start ${searchRadius}m (ceiling ${nearCeilingM}m)`);
+        }
         // v0.61.185 — SG default, JB → 'MY', OTHER → undefined (rely
         // on locationBias.circle). Fixes the Putrajaya 0-result bug.
         // v0.61.271 — Phase 3 fix (audit ledger D6): prefer the
@@ -17294,6 +17314,14 @@ async function cacheBotUsername() {
             console.log(`[Cuisine-Search] D779 specialMode=${specialMode} post-filter ${beforeSpecial} → ${venues.length}`);
           }
         }
+        // v0.62.997 — near first: Places treats the circle as a bias, not a bound, so it returns places outside it.
+        // Keep only the ones inside the start radius; the widening further down adds wider ones only when this
+        // leaves too few.
+        if (nearActive) {
+          const beforeNear = venues.length;
+          venues = nearFirst.withinRadius(venues, searchCenter, searchRadius);
+          console.log(`[Cuisine-Search] D797 near-first within ${searchRadius}m: ${beforeNear} → ${venues.length}`);
+        }
         // v0.61.275 — Plan B: cached-Gemini-label post-filter.
         // Reads dgv:labels:<key> hash (populated by /ver → 🤖
         // Gemini verify OR the v0.61.282 inline D703f path) and
@@ -17340,10 +17368,16 @@ async function cacheBotUsername() {
           const slug = String(cuisineMetas[0]?.slug || '').toLowerCase();
           if (GEMINI_CACHE_KEYS.has(slug)) geminiCacheKey = slug;
         }
-        if (geminiCacheKey) {
+        // v0.62.997, fourth Codex review of #1942 — the cuisine verification below (cached verdicts, then an online
+        // check of the unlabelled) is ONE function, applied to the first pool with the never-empty floor, as before,
+        // and to each near-first widening step without it, so a step whose places are all unrelated adds nothing.
+        // Every place it rejects is remembered, so widening does not bring a rejected place back.
+        const cuisineRejectedIds = new Set();
+        async function verifyCuisine(list, { floor = false } = {}) {
+          let out = list;
           try {
-            const before = venues.length;
-            const prefilter = venues;
+            const before = list.length;
+            const prefilter = list;
             const labelsKey = `dgv:labels:${geminiCacheKey}`;
             const labelsMap = (redis && redis.isOpen) ? await redis.hGetAll(labelsKey).catch(() => null) : {};
             let dropped = 0, unlabeled = 0;
@@ -17357,7 +17391,7 @@ async function cacheBotUsername() {
               }
               try {
                 const parsed = JSON.parse(raw);
-                if (parsed.label === 'unrelated') { dropped++; return false; }
+                if (parsed.label === 'unrelated') { dropped++; if (v.placeId) cuisineRejectedIds.add(v.placeId); return false; }
               } catch { /* malformed entry: keep venue */ }
               return true;
             });
@@ -17366,9 +17400,9 @@ async function cacheBotUsername() {
             // `unrelated` it zeroed the page (a thin-cuisine "1 result" /
             // empty cause). Demote-don't-empty: if the gate would clear the
             // pool, keep the pre-filter set.
-            venues = require('./pool-floor').demoteNeverEmpty(kept, prefilter);
-            const gFloored = venues.length !== kept.length;
-            console.log(`[Cuisine-Search] D703e Gemini-label post-filter (${geminiCacheKey}): ${before} → ${venues.length}  (dropped=${dropped} unrelated, unlabeled=${unlabeled} passed through${gFloored ? '; floor — all unrelated, kept pre-filter pool' : ''})`);
+            out = floor ? require('./pool-floor').demoteNeverEmpty(kept, prefilter) : kept;
+            const gFloored = out.length !== kept.length;
+            console.log(`[Cuisine-Search] D703e Gemini-label post-filter (${geminiCacheKey}${floor ? '' : ', near-first step'}): ${before} → ${out.length}  (dropped=${dropped} unrelated, unlabeled=${unlabeled} passed through${gFloored ? '; floor — all unrelated, kept pre-filter pool' : ''})`);
 
             // v0.61.282 — online verify-then-cache. When the cache
             // didn't cover all venues AND GEMINI_API_KEY is set, run
@@ -17391,7 +17425,7 @@ async function cacheBotUsername() {
                   address: v.formattedAddress || v.area || '',
                   reviewSnippets: Array.isArray(v.reviewSnippets) ? v.reviewSnippets.slice(0, 3) : []
                 }));
-                const beforeOnline = venues.length;
+                const beforeOnline = out.length;
                 const res = await _processBatch({
                   apiKey,
                   model: require('./gemini-models').LITE,   // v0.62.722 — 2.5 retired by Google
@@ -17415,16 +17449,16 @@ async function cacheBotUsername() {
                     });
                   }
                   let onlineDropped = 0;
-                  venues = venues.filter((v) => {
+                  out = out.filter((v) => {
                     const lab = byPlaceId.get(v.placeId);
-                    if (lab && lab.label === 'unrelated') { onlineDropped++; return false; }
+                    if (lab && lab.label === 'unrelated') { onlineDropped++; cuisineRejectedIds.add(v.placeId); return false; }
                     return true;
                   });
                   if (Object.keys(entriesToCache).length > 0 && redis && redis.isOpen) {
                     await redis.hSet(labelsKey, entriesToCache).catch(() => {});
                     await redis.expire(labelsKey, 30 * 24 * 60 * 60).catch(() => {});
                   }
-                  console.log(`[Cuisine-Search] D703f online verify-then-cache (${geminiCacheKey}): batched=${batch.length}, labels written=${Object.keys(entriesToCache).length}, dropped=${onlineDropped} unrelated (${beforeOnline} → ${venues.length})`);
+                  console.log(`[Cuisine-Search] D703f online verify-then-cache (${geminiCacheKey}): batched=${batch.length}, labels written=${Object.keys(entriesToCache).length}, dropped=${onlineDropped} unrelated (${beforeOnline} → ${out.length})`);
                 } else if (!res.ok) {
                   console.warn(`[Cuisine-Search] D703f online verify failed: ${res.error || 'unknown'}`);
                 }
@@ -17435,6 +17469,10 @@ async function cacheBotUsername() {
           } catch (err) {
             console.warn(`[Cuisine-Search] D703e Gemini-label lookup failed: ${err.message}`);
           }
+          return out;
+        }
+        if (geminiCacheKey) {
+          venues = await verifyCuisine(venues, { floor: true });
         }
         // v0.61.129 — O-23: progressive radius widening for special
         // modes. Per scripts/Create_2_buttons.MD "Fallback behaviour":
@@ -17632,17 +17670,20 @@ async function cacheBotUsername() {
         } catch (err) {
           console.warn('[Cuisine-Search] geo-scope pass failed (keeping unscoped pool):', err.message);
         }
-        if (filters.openNow) venues = venues.filter((v) => v.openNow !== false);
+        // v0.62.997, Codex P1 on #1942 — open now, price, home-based and pet-friendly are ONE set of checks
+        // (cuisine-near-first.activeFilterPredicates), applied here and to the places the near-first widening
+        // adds, so a widened place cannot skip a filter the first search enforces. Moved unchanged in meaning.
+        const activeChecks = nearFirst.activeFilterPredicates(filters, { priceTierFromRange: require('./currency-format').priceTierFromRange });
+        const activeCheck = (name) => {
+          const c = activeChecks.find((x) => x.name === name);
+          return c ? c.test : () => true;
+        };
+        if (filters.openNow) venues = venues.filter(activeCheck('openNow'));
         if (filters.prices?.length) {
-          const allowed = new Set(filters.prices.map((p) => p.length));
-          venues = venues.filter((v) => {
-            // v0.62.x — filter on the MONEY shown (priceRange → tier); fall back
-            // to Google price_level; drop venues with NO price signal when a
-            // price filter is active (was: null always passed → "$100 under $").
-            const tier = require('./currency-format').priceTierFromRange(v.priceRange)
-              ?? (Number.isFinite(v.priceLevel) ? v.priceLevel : null);
-            return tier != null && allowed.has(tier);
-          });
+          // v0.62.x — filter on the MONEY shown (priceRange → tier); fall back
+          // to Google price_level; drop venues with NO price signal when a
+          // price filter is active (was: null always passed → "$100 under $").
+          venues = venues.filter(activeCheck('prices'));
         }
         // v0.57.16: "Home-based" filter — heuristic for HDB / condo
         // home-kitchens and takeaway-only operators that show up on
@@ -17660,14 +17701,8 @@ async function cacheBotUsername() {
           // and meal_takeaway / meal_delivery primary types. Order
           // matters for human readability but `.test` is OR so
           // ordering doesn't affect match outcome.
-          const HBB_PATTERNS = /\bprivate dining\b|\bhome[-\s]?cook(ed|ing)?\b|\bhome[-\s]?based\b|\bhome[-\s]?meal(s)?\b|\bhouse[-\s]?based\b|\bblk\s*\d|#\d{2,3}-\d{2,3}|\bhdb\b/i;
-          const HBB_TYPES = new Set(['meal_takeaway', 'meal_delivery']);
-          venues = venues.filter((v) => {
-            if (HBB_TYPES.has(v.primaryType)) return true;
-            const haystack = `${v.name || ''} ${v.area || ''}`;
-            if (HBB_PATTERNS.test(haystack)) return true;
-            return false;
-          });
+          // v0.62.997 — the patterns and types now live in cuisine-near-first.js (HBB_PATTERNS, HBB_TYPES).
+          venues = venues.filter(activeCheck('homeBased'));
         }
         // v0.61.349 — the "New" pill now uses /hidden's review-time
         // refute instead of the v0.57.6 ≤150-review proxy (operator:
@@ -17737,12 +17772,9 @@ async function cacheBotUsername() {
         // venues), but only allowsDogs=true OR name-signal venues
         // pass this post-filter.
         if (filters.petFriendly && venues.length > 0) {
-          const PET_NAME_RX = /\bpet[-\s]?friendly\b|\bdog[-\s]?friendly\b|\bpet[-\s]?allowed\b|\bpets?\s+welcome\b|\bdogs?\s+welcome\b/i;
+          // v0.62.997 — the name pattern now lives in cuisine-near-first.js (PET_NAME_RX).
           const before = venues.length;
-          venues = venues.filter((v) =>
-            v.allowsDogs === true ||
-            PET_NAME_RX.test(v.name || '')
-          );
+          venues = venues.filter(activeCheck('petFriendly'));
           const flagged = venues.filter((v) => v.allowsDogs === true).length;
           const named = venues.length - flagged;
           console.log(`[Cuisine-Search] petFriendly strict (v0.60.179): kept ${venues.length}/${before} (allowsDogs=true: ${flagged}, pet-friendly-named: ${named})`);
@@ -17903,21 +17935,24 @@ async function cacheBotUsername() {
         // fruit stalls". Ranking, not filtering — mis-typed real stalls stay.
         const durianFruitFirst = (specialMode === 'durian');
         const _durianTypeTier = durianFruitFirst ? require('./special-mode').durianTypeTier : null;
+        // v0.62.997, second Codex review of #1942 — one named comparator, so the near-first widening below re-sorts
+        // with the same keys (durian tiers, recency band, then distance) instead of distance alone.
+        const unseenOrder = (a, b) => {
+          if (durianFruitFirst) {
+            const ta = _durianTypeTier(a), tb = _durianTypeTier(b);
+            if (ta !== tb) return ta - tb;
+          }
+          if (durianSoftRating) {
+            const pa = _durianPref(a), pb = _durianPref(b);
+            if (pa !== pb) return pa - pb;
+          }
+          const ba = a._recencyBand === 'fill' ? 1 : 0;
+          const bb = b._recencyBand === 'fill' ? 1 : 0;
+          if (ba !== bb) return ba - bb;
+          return (a.distanceM || 0) - (b.distanceM || 0);
+        };
         if (!skipCacheForShuffle) {
-          trulyUnseen.sort((a, b) => {
-            if (durianFruitFirst) {
-              const ta = _durianTypeTier(a), tb = _durianTypeTier(b);
-              if (ta !== tb) return ta - tb;
-            }
-            if (durianSoftRating) {
-              const pa = _durianPref(a), pb = _durianPref(b);
-              if (pa !== pb) return pa - pb;
-            }
-            const ba = a._recencyBand === 'fill' ? 1 : 0;
-            const bb = b._recencyBand === 'fill' ? 1 : 0;
-            if (ba !== bb) return ba - bb;
-            return (a.distanceM || 0) - (b.distanceM || 0);
-          });
+          trulyUnseen.sort(unseenOrder);
         }
         // v0.61.239 — first-tap page = 5 (a curated taste); follow-up taps
         // 12 (PAGE_SIZE-aligned). Hoisted above the re-fetch so its thinness
@@ -17954,7 +17989,104 @@ async function cacheBotUsername() {
         // ≤2 extra Places passes. I4 guard: the wider pool merges into THIS
         // request's unseen list only — never written back to the per-variant
         // `cuisine:pool:` cache (keyed on the base searchRadius).
-        if (!skipCacheForShuffle && !specialMode && isFirstBatch && trulyUnseen.length < FIRST_TAP_SLICE) {
+        // v0.62.997 — near first: fewer than 6 unseen places inside the start radius → search again at 5, 10, then
+        // 20 km (never past nearCeilingM), keeping only places inside each step and passing them through the same
+        // venue filter, rating floor and seen sets as the base pool. At most three extra searches. Any batch, not only
+        // the first, so a later tap that has used up the near circle widens too. Skipped past ~14 s, like the
+        // special-mode widening, so it cannot push the request into the 20 s deadline.
+        // Third Codex review of #1942 — on a New search whose pool is only the established fall-back (noProvenNew),
+        // none of it counts as held: counting it stopped widening after one new place, which then replaced the
+        // fall-back and left one result, and a fall-back of six or more stopped widening from starting at all.
+        const nearHeld = (filters.newlyOpened && noProvenNew) ? 0 : trulyUnseen.length;
+        if (nearActive && nearHeld < nearFirst.NEAR_MIN && _elapsed() < 14000) {
+          try {
+            const vfNear = require('./venue-filters');
+            // Curated eateries already held, seen or offered by an earlier step are not offered again (each costs a
+            // reviews lookup in the "new" rule).
+            const nearSkipIds = new Set([...venues.map((v) => v && v.placeId).filter(Boolean), ...seen, ...sessionSeen, ...cuisineRejectedIds]);
+            const nearFloorOpts = require('./newness-filter').newnessFloorOpts(ratingPrefLib.ratingPrefToFloorOpts(effRatingPref), !!filters.newlyOpened);
+            const nr = await nearFirst.widenNear({
+              have: nearHeld,
+              center: searchCenter,
+              startM: searchRadius,
+              ceilingM: nearCeilingM,
+              seeds: cuisinesForDiscover,
+              regionCode: searchRegionCode,
+              lang: csLang,
+              existingPlaceIds: [...venues.map((v) => v && v.placeId).filter(Boolean), ...seen, ...sessionSeen],
+              discoverFn: (opts) => pipeline.discover({ ...opts, redis, maxResults: 30, maxPages: 3, expandSingaporean: !skipExpand }),
+              // v0.62.997, Codex P1 on #1942 — a widened place passes every filter the first search applies to its
+              // own pool: the shared yes/no checks, the cuisine match for gated cuisines, the cross-border scope
+              // (with NO never-empty fall-back, so a step that scopes to nothing adds nothing), and the "new" rule
+              // (all of a step's places are dropped when none is provably new). Then the venue filter, the rating
+              // floor and the seen sets, as before.
+              prepare: async (list, { radiusM } = {}) => {
+                let kept = list.filter((v) => activeChecks.every((c) => c.test(v)));
+                if (allSelectedAreGated && gatedNames.length) kept = kept.filter((v) => venueMatchesAnyCuisine(v, gatedNames));
+                // Fourth Codex review of #1942 — the same cuisine verification as the first pool, without its floor.
+                kept = kept.filter((v) => !cuisineRejectedIds.has(v.placeId));
+                if (geminiCacheKey && kept.length) kept = await verifyCuisine(kept, { floor: false });
+                if (kept.length) {
+                  const scopedNear = await require('./cuisine-geo-scope').scopeVenuesByRegion({
+                    venues: kept, isJB, isOther, lat, lng,
+                    anchorCap, searchRadius: nearCeilingM,
+                    locationMode: require('./location-mode'),
+                    demoteNeverEmpty: (keptNear) => keptNear,
+                  });
+                  kept = scopedNear.venues || [];
+                }
+                // Third Codex review of #1942 — the first search gathers curated new eateries within the 2 km start
+                // radius only, so each step adds the ones within its own radius, at the same point as the first
+                // search (after the cuisine match and the scope, before the "new" rule), facing the pet-friendly
+                // check as they do there.
+                if (filters.newlyOpened && Number.isFinite(radiusM)) {
+                  kept = await externalEateries.forNewSearch(kept, { redis, center: searchCenter, radiusM, filters, cuisines, logLabel: 'Cuisine-New-Near' });
+                  kept = kept.filter((v) => v && v.placeId && !nearSkipIds.has(v.placeId));
+                  kept = kept.filter(activeCheck('petFriendly'));
+                }
+                if (filters.newlyOpened && kept.length) {
+                  const { applyNewnessRule } = require('./newness-filter');
+                  const nw = await applyNewnessRule(kept, { redis });
+                  kept = nw.noProvenNew ? [] : nw.venues;
+                }
+                kept = kept.filter(vfNear.passesVenueFilter);
+                if (!durianSoftRating) kept = vfNear.applyRatingFloor(kept, nearFloorOpts);
+                const offered = kept.filter((v) => v.placeId && !seen.has(v.placeId) && !sessionSeen.has(v.placeId));
+                for (const v of offered) nearSkipIds.add(v.placeId);
+                return offered;
+              },
+              // Codex P2 on #1942 — the widening stops when the route's 14-second widening budget runs out.
+              timeLeftMs: () => 14000 - _elapsed(),
+            });
+            const preWiden = new Set(venues);
+            for (const v of nr.venues) { venues.push(v); unseenInCriteria.push(v); trulyUnseen.push(v); }
+            // Second Codex review of #1942 — with nothing provably new inside the start radius, the "new" rule kept
+            // the established places as a fall-back and raised noProvenNew. Widened places have each passed the
+            // rule (a step with nothing provably new adds nothing), so once widening adds any, the fall-back's
+            // premise no longer holds: the fall-back places go, and so does the "none new nearby" flag.
+            if (filters.newlyOpened && noProvenNew && nr.venues.length) {
+              const dropFallback = (arr) => {
+                const keep = arr.filter((v) => !preWiden.has(v));
+                arr.length = 0;
+                arr.push(...keep);
+              };
+              dropFallback(venues);
+              dropFallback(unseenInCriteria);
+              dropFallback(trulyUnseen);
+              noProvenNew = false;
+              console.log(`[Cuisine-Search] D797 near-first found ${nr.venues.length} provably new; established fall-back dropped`);
+            }
+            if (!skipCacheForShuffle) trulyUnseen.sort(unseenOrder);
+            if (nr.widened) {
+              nearRadiusM = nr.finalRadiusM;
+              nearWidenedToM = nr.finalRadiusM;
+            }
+            console.log(`[Cuisine-Search] D797 near-first done: +${nr.venues.length} (fetches=${nr.fetches}, radius ${nearRadiusM}m); unseen now ${trulyUnseen.length}`);
+          } catch (err) {
+            console.warn('[Cuisine-Search] near-first widening failed (non-fatal):', err.message);
+          }
+        }
+        if (!nearActive && !skipCacheForShuffle && !specialMode && isFirstBatch && trulyUnseen.length < FIRST_TAP_SLICE) {
           try {
             const { refetchOuterRings } = require('./cuisine-nearby-refetch');
             const vf = require('./venue-filters');
@@ -18065,9 +18197,11 @@ async function cacheBotUsername() {
         if (!skipCacheForShuffle && !specialMode && isFirstBatch) {
           try {
             const { widenAndPick } = require('./cuisine-nearby-widen');
-            const widenCap = (Number.isFinite(anchorCap) && anchorCap > 0)
-              ? Math.min(anchorCap, searchRadius)
-              : searchRadius;
+            // v0.62.997 — on a near-first search the pool may now reach nearRadiusM (widened), so that is the cap.
+            const widenCap = nearActive ? nearRadiusM
+              : (Number.isFinite(anchorCap) && anchorCap > 0)
+                ? Math.min(anchorCap, searchRadius)
+                : searchRadius;
             const widened = widenAndPick({ venues: trulyUnseen, cap: widenCap });
             console.log(`[Cuisine-Search] D790 nearby-widen tier=${widened.tier} radiusM=${widened.radiusM} satisfied=${widened.satisfied} from=${trulyUnseen.length} to=${widened.venues.length}`);
             // Only honour the tighter tier when it can fill the page; else
@@ -18565,6 +18699,12 @@ async function cacheBotUsername() {
           cumulativeStart, cumulativeEnd, finalBatch,
           debug: { cuisineQueries, modifiers, scope: 'sg-wide-50km' }
         };
+        // v0.62.997 — near first: the radius the places were drawn from, and the widened radius when it widened, so
+        // the result can say "widened to N km".
+        if (nearActive) {
+          payload.nearRadiusM = nearRadiusM;
+          if (nearWidenedToM) payload.nearWidenedToM = nearWidenedToM;
+        }
         // v0.61.126 — special-mode response metadata. The TMA renders
         // the "Limited matches nearby. Showing the closest <mode>-
         // related results." line per scripts/Create_2_buttons.MD when
