@@ -234,6 +234,15 @@ describe('widening awaits an async filter, and keeps to a time limit (Codex P1, 
     expect(r.stoppedForTime).toBe(true);
     expect(r.fetches).toBe(1);
   });
+
+  // Third Codex review of #1942 (eaefc9f, 01-12 '26): the caller adds curated new eateries per step, so its filter
+  // is told the step's radius, and is called even when Google returns nothing at that step.
+  it('the filter is given each step\'s radius, and runs even when a step finds nothing on Google', async () => {
+    const seenRadii = [];
+    const prepare = async (list, opts) => { seenRadii.push([list.length, opts && opts.radiusM]); return list; };
+    await nf.widenNear({ ...base, have: 0, discoverFn: fakeDiscover({}), prepare });
+    expect(seenRadii).toEqual([[0, 5000], [0, 10000], [0, 20000]]);
+  });
 });
 
 describe('the search route uses it', () => {
@@ -250,7 +259,8 @@ describe('the search route uses it', () => {
   });
   it('keeps only places within the start radius, then widens while the unseen pool is under the minimum', () => {
     expect(src).toMatch(/if \(nearActive\) \{[^}]*venues = nearFirst\.withinRadius\(venues, searchCenter, searchRadius\)/s);
-    expect(src).toMatch(/if \(nearActive && trulyUnseen\.length < nearFirst\.NEAR_MIN/);
+    // 01-12 '26: the count is `nearHeld` (the unseen pool, or 0 when it holds only the New fall-back); see below.
+    expect(src).toMatch(/if \(nearActive && nearHeld < nearFirst\.NEAR_MIN/);
     expect(src).toMatch(/nearFirst\.widenNear\(\{/);
   });
   it('the old outer-ring re-fetch does not run on a near-first search, so nothing is added past the reported radius', () => {
@@ -270,7 +280,7 @@ describe('the search route uses it', () => {
     expect(src).not.toMatch(/const PET_NAME_RX = /);
   });
   it('widened places pass the shared checks, the cuisine match, the cross-border scope with no fall-back, and the new rule', () => {
-    const block = src.slice(src.indexOf('if (nearActive && trulyUnseen.length < nearFirst.NEAR_MIN'), src.indexOf('if (!nearActive && !skipCacheForShuffle'));
+    const block = src.slice(src.indexOf('if (nearActive && nearHeld < nearFirst.NEAR_MIN'), src.indexOf('if (!nearActive && !skipCacheForShuffle'));
     expect(block.length).toBeGreaterThan(200);
     expect(block).toMatch(/activeChecks\.every\(\(c\) => c\.test\(v\)\)/);
     expect(block).toMatch(/venueMatchesAnyCuisine\(v, gatedNames\)/);
@@ -283,7 +293,7 @@ describe('the search route uses it', () => {
     expect(src).toMatch(/timeLeftMs: \(\) => 14000 - _elapsed\(\)/);
   });
   // Second Codex review of #1942 (ad3600a, 01-12 '26), both P2 and both verified in the code before fixing.
-  const widenBlock = () => src.slice(src.indexOf('if (nearActive && trulyUnseen.length < nearFirst.NEAR_MIN'), src.indexOf('if (!nearActive && !skipCacheForShuffle'));
+  const widenBlock = () => src.slice(src.indexOf('if (nearActive && nearHeld < nearFirst.NEAR_MIN'), src.indexOf('if (!nearActive && !skipCacheForShuffle'));
   // P2: after widening the list was re-sorted by distance alone, so 3-6 month "fill" places could page ahead of
   // strict new ones found farther out. One comparator now orders the unseen list both times.
   it('the unseen list is ordered by one comparator, before and after widening (recency band before distance)', () => {
@@ -305,5 +315,22 @@ describe('the search route uses it', () => {
     for (const list of ['venues', 'unseenInCriteria', 'trulyUnseen']) {
       expect(block).toMatch(new RegExp(`dropFallback\\(${list}\\)`));
     }
+  });
+  // Third Codex review of #1942 (eaefc9f, 01-12 '26), both P2 and both verified in the code before fixing.
+  // P2: an established fall-back counted as held, so widening stopped after one new place (which then replaced the
+  // fall-back) or never started. On a New search with only the fall-back, nothing is held.
+  it('on a New search holding only the established fall-back, widening counts nothing as held', () => {
+    expect(src).toMatch(/const nearHeld = \(filters\.newlyOpened && noProvenNew\) \? 0 : trulyUnseen\.length;/);
+    expect(src).toMatch(/if \(nearActive && nearHeld < nearFirst\.NEAR_MIN && _elapsed\(\) < 14000\)/);
+    expect(widenBlock()).toMatch(/have: nearHeld,/);
+  });
+  // P2: curated new eateries were gathered only within the 2 km start radius, so ones 2 to 20 km out were lost
+  // even when the search widened. Each step now adds the curated ones within its own radius, and they face the
+  // pet-friendly check, as in the first search.
+  it('each widening step adds the curated new eateries within its radius', () => {
+    const block = widenBlock();
+    expect(block).toMatch(/prepare: async \(list, \{ radiusM \} = \{\}\) =>/);
+    expect(block).toMatch(/if \(filters\.newlyOpened && Number\.isFinite\(radiusM\)\) \{[\s\S]*?externalEateries\.forNewSearch\(kept, \{ redis, center: searchCenter, radiusM, filters, cuisines,/);
+    expect(block).toMatch(/kept = kept\.filter\(activeCheck\('petFriendly'\)\);/);
   });
 });
