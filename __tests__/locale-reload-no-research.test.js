@@ -157,8 +157,12 @@ describe('a locale toggle re-languages the map without re-running the search', (
     // v0.62.993 - 19 → 20: "Eateries here / near here" on a map place card (spec 2026-11-23-place-card-any-map-icon,
     // Part C). Explicit: the reader pressed a button that says it searches. It was missing in v0.62.992, where the
     // button set the place and searched nothing (operator, 23-11 '26: "the search didn't refresh the cards").
+    // v0.62.997 - 20 → 19: the start-up check's search at the phone's position after a switch (automatic, `auto: true`)
+    // went with the switch. Cuisine no longer reads the phone at launch (operator, 28-11 '26: "Never automatically"),
+    // so a saved place is always kept. Spec 2026-11-28-cuisine-saved-place-near-first, Amendment 1 (operator, 30-11 '26:
+    // "(a) Change to 19").
     expect(calls.length, 'a runSearch call site was added or removed — classify it, then bump this')
-      .toBe(20);
+      .toBe(19);
   });
 
   it('the gate is ONE decision, not a patch at each site', () => {
