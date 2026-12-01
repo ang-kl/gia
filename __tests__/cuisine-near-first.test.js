@@ -333,4 +333,17 @@ describe('the search route uses it', () => {
     expect(block).toMatch(/if \(filters\.newlyOpened && Number\.isFinite\(radiusM\)\) \{[\s\S]*?externalEateries\.forNewSearch\(kept, \{ redis, center: searchCenter, radiusM, filters, cuisines,/);
     expect(block).toMatch(/kept = kept\.filter\(activeCheck\('petFriendly'\)\);/);
   });
+  // Fourth Codex review of #1942 (c8c50f9, 01-12 '26), P2, verified in the code before fixing: widening skipped the
+  // cuisine verification (cached "unrelated" verdicts, then the online check of the unlabelled) that the first pool
+  // gets for single-cuisine searches such as Japanese, and could bring back a place that check had just removed.
+  it('one cuisine verification serves the first pool (with its floor) and each widening step (without it)', () => {
+    expect(src).toMatch(/async function verifyCuisine\(list, \{ floor = false \} = \{\}\) \{/);
+    expect(src).toMatch(/out = floor \? require\('\.\/pool-floor'\)\.demoteNeverEmpty\(kept, prefilter\) : kept;/);
+    expect(src).toMatch(/if \(geminiCacheKey\) \{\s*venues = await verifyCuisine\(venues, \{ floor: true \}\);\s*\}/);
+    expect(widenBlock()).toMatch(/if \(geminiCacheKey && kept\.length\) kept = await verifyCuisine\(kept, \{ floor: false \}\);/);
+  });
+  it('a place the verification rejected is not offered again by widening', () => {
+    expect((src.match(/cuisineRejectedIds\.add\(v\.placeId\)/g) || []).length).toBeGreaterThanOrEqual(2);
+    expect(src).toMatch(/const nearSkipIds = new Set\(\[[^\]]*\.\.\.cuisineRejectedIds/);
+  });
 });
