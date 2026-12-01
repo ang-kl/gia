@@ -282,4 +282,26 @@ describe('the search route uses it', () => {
   it('the widening is given the time left before the route\'s 14-second widening budget', () => {
     expect(src).toMatch(/timeLeftMs: \(\) => 14000 - _elapsed\(\)/);
   });
+  // Second Codex review of #1942 (ad3600a, 01-12 '26), both P2 and both verified in the code before fixing.
+  const widenBlock = () => src.slice(src.indexOf('if (nearActive && trulyUnseen.length < nearFirst.NEAR_MIN'), src.indexOf('if (!nearActive && !skipCacheForShuffle'));
+  // P2: after widening the list was re-sorted by distance alone, so 3-6 month "fill" places could page ahead of
+  // strict new ones found farther out. One comparator now orders the unseen list both times.
+  it('the unseen list is ordered by one comparator, before and after widening (recency band before distance)', () => {
+    expect(src).toMatch(/const unseenOrder = \(a, b\) => \{[\s\S]*?_recencyBand === 'fill'[\s\S]*?\};/);
+    expect((src.match(/trulyUnseen\.sort\(unseenOrder\)/g) || []).length).toBeGreaterThanOrEqual(2);
+    const block = widenBlock();
+    expect(block).toMatch(/trulyUnseen\.sort\(unseenOrder\)/);
+    expect(block).not.toMatch(/trulyUnseen\.sort\(\(a, b\) => \(a\.distanceM/);
+  });
+  // P2: with nothing provably new inside the start radius, the "new" rule keeps established places as a fall-back
+  // and raises noProvenNew. When widening then finds provably new places, the fall-back and the flag go.
+  it('provably new places found by widening replace the established fall-back and clear noProvenNew', () => {
+    const block = widenBlock();
+    expect(block).toMatch(/const preWiden = new Set\(venues\)/);
+    expect(block).toMatch(/if \(filters\.newlyOpened && noProvenNew && nr\.venues\.length\) \{/);
+    expect(block).toMatch(/noProvenNew = false;/);
+    for (const list of ['venues', 'unseenInCriteria', 'trulyUnseen']) {
+      expect(block).toMatch(new RegExp(`dropFallback\\(${list}\\)`));
+    }
+  });
 });
