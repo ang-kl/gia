@@ -17984,12 +17984,19 @@ async function cacheBotUsername() {
         // venue filter, rating floor and seen sets as the base pool. At most three extra searches. Any batch, not only
         // the first, so a later tap that has used up the near circle widens too. Skipped past ~14 s, like the
         // special-mode widening, so it cannot push the request into the 20 s deadline.
-        if (nearActive && trulyUnseen.length < nearFirst.NEAR_MIN && _elapsed() < 14000) {
+        // Third Codex review of #1942 — on a New search whose pool is only the established fall-back (noProvenNew),
+        // none of it counts as held: counting it stopped widening after one new place, which then replaced the
+        // fall-back and left one result, and a fall-back of six or more stopped widening from starting at all.
+        const nearHeld = (filters.newlyOpened && noProvenNew) ? 0 : trulyUnseen.length;
+        if (nearActive && nearHeld < nearFirst.NEAR_MIN && _elapsed() < 14000) {
           try {
             const vfNear = require('./venue-filters');
+            // Curated eateries already held, seen or offered by an earlier step are not offered again (each costs a
+            // reviews lookup in the "new" rule).
+            const nearSkipIds = new Set([...venues.map((v) => v && v.placeId).filter(Boolean), ...seen, ...sessionSeen]);
             const nearFloorOpts = require('./newness-filter').newnessFloorOpts(ratingPrefLib.ratingPrefToFloorOpts(effRatingPref), !!filters.newlyOpened);
             const nr = await nearFirst.widenNear({
-              have: trulyUnseen.length,
+              have: nearHeld,
               center: searchCenter,
               startM: searchRadius,
               ceilingM: nearCeilingM,
@@ -18003,7 +18010,7 @@ async function cacheBotUsername() {
               // (with NO never-empty fall-back, so a step that scopes to nothing adds nothing), and the "new" rule
               // (all of a step's places are dropped when none is provably new). Then the venue filter, the rating
               // floor and the seen sets, as before.
-              prepare: async (list) => {
+              prepare: async (list, { radiusM } = {}) => {
                 let kept = list.filter((v) => activeChecks.every((c) => c.test(v)));
                 if (allSelectedAreGated && gatedNames.length) kept = kept.filter((v) => venueMatchesAnyCuisine(v, gatedNames));
                 if (kept.length) {
@@ -18015,6 +18022,15 @@ async function cacheBotUsername() {
                   });
                   kept = scopedNear.venues || [];
                 }
+                // Third Codex review of #1942 — the first search gathers curated new eateries within the 2 km start
+                // radius only, so each step adds the ones within its own radius, at the same point as the first
+                // search (after the cuisine match and the scope, before the "new" rule), facing the pet-friendly
+                // check as they do there.
+                if (filters.newlyOpened && Number.isFinite(radiusM)) {
+                  kept = await externalEateries.forNewSearch(kept, { redis, center: searchCenter, radiusM, filters, cuisines, logLabel: 'Cuisine-New-Near' });
+                  kept = kept.filter((v) => v && v.placeId && !nearSkipIds.has(v.placeId));
+                  kept = kept.filter(activeCheck('petFriendly'));
+                }
                 if (filters.newlyOpened && kept.length) {
                   const { applyNewnessRule } = require('./newness-filter');
                   const nw = await applyNewnessRule(kept, { redis });
@@ -18022,7 +18038,9 @@ async function cacheBotUsername() {
                 }
                 kept = kept.filter(vfNear.passesVenueFilter);
                 if (!durianSoftRating) kept = vfNear.applyRatingFloor(kept, nearFloorOpts);
-                return kept.filter((v) => v.placeId && !seen.has(v.placeId) && !sessionSeen.has(v.placeId));
+                const offered = kept.filter((v) => v.placeId && !seen.has(v.placeId) && !sessionSeen.has(v.placeId));
+                for (const v of offered) nearSkipIds.add(v.placeId);
+                return offered;
               },
               // Codex P2 on #1942 — the widening stops when the route's 14-second widening budget runs out.
               timeLeftMs: () => 14000 - _elapsed(),

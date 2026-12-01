@@ -137,7 +137,9 @@ async function widenNear({
     // still keep it.
     const inside = withinRadius(raw.filter((v) => v && v.placeId && !ids.has(v.placeId)), center, step);
     // Codex P1: the caller's filter may be async (the "new" rule fetches reviews), so it is awaited.
-    let fresh = (await prepare(inside)) || [];
+    // Third Codex review: the filter is told this step's radius, because the caller adds curated new eateries within
+    // it; it runs even when Google found nothing at this step.
+    let fresh = (await prepare(inside, { radiusM: step })) || [];
     for (const v of fresh) {
       if (!v || !v.placeId || ids.has(v.placeId)) continue;
       ids.add(v.placeId);
