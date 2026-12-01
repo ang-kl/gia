@@ -17368,10 +17368,16 @@ async function cacheBotUsername() {
           const slug = String(cuisineMetas[0]?.slug || '').toLowerCase();
           if (GEMINI_CACHE_KEYS.has(slug)) geminiCacheKey = slug;
         }
-        if (geminiCacheKey) {
+        // v0.62.997, fourth Codex review of #1942 — the cuisine verification below (cached verdicts, then an online
+        // check of the unlabelled) is ONE function, applied to the first pool with the never-empty floor, as before,
+        // and to each near-first widening step without it, so a step whose places are all unrelated adds nothing.
+        // Every place it rejects is remembered, so widening does not bring a rejected place back.
+        const cuisineRejectedIds = new Set();
+        async function verifyCuisine(list, { floor = false } = {}) {
+          let out = list;
           try {
-            const before = venues.length;
-            const prefilter = venues;
+            const before = list.length;
+            const prefilter = list;
             const labelsKey = `dgv:labels:${geminiCacheKey}`;
             const labelsMap = (redis && redis.isOpen) ? await redis.hGetAll(labelsKey).catch(() => null) : {};
             let dropped = 0, unlabeled = 0;
@@ -17385,7 +17391,7 @@ async function cacheBotUsername() {
               }
               try {
                 const parsed = JSON.parse(raw);
-                if (parsed.label === 'unrelated') { dropped++; return false; }
+                if (parsed.label === 'unrelated') { dropped++; if (v.placeId) cuisineRejectedIds.add(v.placeId); return false; }
               } catch { /* malformed entry: keep venue */ }
               return true;
             });
@@ -17394,9 +17400,9 @@ async function cacheBotUsername() {
             // `unrelated` it zeroed the page (a thin-cuisine "1 result" /
             // empty cause). Demote-don't-empty: if the gate would clear the
             // pool, keep the pre-filter set.
-            venues = require('./pool-floor').demoteNeverEmpty(kept, prefilter);
-            const gFloored = venues.length !== kept.length;
-            console.log(`[Cuisine-Search] D703e Gemini-label post-filter (${geminiCacheKey}): ${before} → ${venues.length}  (dropped=${dropped} unrelated, unlabeled=${unlabeled} passed through${gFloored ? '; floor — all unrelated, kept pre-filter pool' : ''})`);
+            out = floor ? require('./pool-floor').demoteNeverEmpty(kept, prefilter) : kept;
+            const gFloored = out.length !== kept.length;
+            console.log(`[Cuisine-Search] D703e Gemini-label post-filter (${geminiCacheKey}${floor ? '' : ', near-first step'}): ${before} → ${out.length}  (dropped=${dropped} unrelated, unlabeled=${unlabeled} passed through${gFloored ? '; floor — all unrelated, kept pre-filter pool' : ''})`);
 
             // v0.61.282 — online verify-then-cache. When the cache
             // didn't cover all venues AND GEMINI_API_KEY is set, run
@@ -17419,7 +17425,7 @@ async function cacheBotUsername() {
                   address: v.formattedAddress || v.area || '',
                   reviewSnippets: Array.isArray(v.reviewSnippets) ? v.reviewSnippets.slice(0, 3) : []
                 }));
-                const beforeOnline = venues.length;
+                const beforeOnline = out.length;
                 const res = await _processBatch({
                   apiKey,
                   model: require('./gemini-models').LITE,   // v0.62.722 — 2.5 retired by Google
@@ -17443,16 +17449,16 @@ async function cacheBotUsername() {
                     });
                   }
                   let onlineDropped = 0;
-                  venues = venues.filter((v) => {
+                  out = out.filter((v) => {
                     const lab = byPlaceId.get(v.placeId);
-                    if (lab && lab.label === 'unrelated') { onlineDropped++; return false; }
+                    if (lab && lab.label === 'unrelated') { onlineDropped++; cuisineRejectedIds.add(v.placeId); return false; }
                     return true;
                   });
                   if (Object.keys(entriesToCache).length > 0 && redis && redis.isOpen) {
                     await redis.hSet(labelsKey, entriesToCache).catch(() => {});
                     await redis.expire(labelsKey, 30 * 24 * 60 * 60).catch(() => {});
                   }
-                  console.log(`[Cuisine-Search] D703f online verify-then-cache (${geminiCacheKey}): batched=${batch.length}, labels written=${Object.keys(entriesToCache).length}, dropped=${onlineDropped} unrelated (${beforeOnline} → ${venues.length})`);
+                  console.log(`[Cuisine-Search] D703f online verify-then-cache (${geminiCacheKey}): batched=${batch.length}, labels written=${Object.keys(entriesToCache).length}, dropped=${onlineDropped} unrelated (${beforeOnline} → ${out.length})`);
                 } else if (!res.ok) {
                   console.warn(`[Cuisine-Search] D703f online verify failed: ${res.error || 'unknown'}`);
                 }
@@ -17463,6 +17469,10 @@ async function cacheBotUsername() {
           } catch (err) {
             console.warn(`[Cuisine-Search] D703e Gemini-label lookup failed: ${err.message}`);
           }
+          return out;
+        }
+        if (geminiCacheKey) {
+          venues = await verifyCuisine(venues, { floor: true });
         }
         // v0.61.129 — O-23: progressive radius widening for special
         // modes. Per scripts/Create_2_buttons.MD "Fallback behaviour":
@@ -17993,7 +18003,7 @@ async function cacheBotUsername() {
             const vfNear = require('./venue-filters');
             // Curated eateries already held, seen or offered by an earlier step are not offered again (each costs a
             // reviews lookup in the "new" rule).
-            const nearSkipIds = new Set([...venues.map((v) => v && v.placeId).filter(Boolean), ...seen, ...sessionSeen]);
+            const nearSkipIds = new Set([...venues.map((v) => v && v.placeId).filter(Boolean), ...seen, ...sessionSeen, ...cuisineRejectedIds]);
             const nearFloorOpts = require('./newness-filter').newnessFloorOpts(ratingPrefLib.ratingPrefToFloorOpts(effRatingPref), !!filters.newlyOpened);
             const nr = await nearFirst.widenNear({
               have: nearHeld,
@@ -18013,6 +18023,9 @@ async function cacheBotUsername() {
               prepare: async (list, { radiusM } = {}) => {
                 let kept = list.filter((v) => activeChecks.every((c) => c.test(v)));
                 if (allSelectedAreGated && gatedNames.length) kept = kept.filter((v) => venueMatchesAnyCuisine(v, gatedNames));
+                // Fourth Codex review of #1942 — the same cuisine verification as the first pool, without its floor.
+                kept = kept.filter((v) => !cuisineRejectedIds.has(v.placeId));
+                if (geminiCacheKey && kept.length) kept = await verifyCuisine(kept, { floor: false });
                 if (kept.length) {
                   const scopedNear = await require('./cuisine-geo-scope').scopeVenuesByRegion({
                     venues: kept, isJB, isOther, lat, lng,
