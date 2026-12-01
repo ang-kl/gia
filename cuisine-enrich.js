@@ -137,8 +137,13 @@ async function enrichFast(top, ctx) {
       // so derive the label from it — WITHOUT setting v.openNow (the Closed
       // corner-tab + open-now filters gate on openNow === false, so leaving it
       // null keeps them untouched; this only fills the informational label).
-      const openLbl = currentOpenString(periods, new Date(), offset, ohLang);
-      if (openLbl) {
+      // v0.62.998 — with no schedule there is nothing to derive from, and closedTodayString falls through to
+      // "Closed": a guess shown as a fact. No periods, no label (operator, 26-11 '26: "Nothing").
+      const hasPeriods = Array.isArray(periods) && periods.length > 0;
+      const openLbl = hasPeriods ? currentOpenString(periods, new Date(), offset, ohLang) : null;
+      if (!hasPeriods) {
+        // no hours line
+      } else if (openLbl) {
         v.openClosingLabel = openLbl;
         v.openClosingByLang = currentOpenByLang(periods, now, offset);
       } else {

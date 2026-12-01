@@ -212,6 +212,7 @@ describe('⚠ the bidirectional namespace guard — this is the deliverable', ()
     'not-enumerable-by-chatid',
     'holds-chatid-as-a-field-not-in-the-key',
     'dead-code-no-writer',
+    'spending-limit-counter',
   ]);
 
   it('every exemption carries a reason from the fixed set', () => {
