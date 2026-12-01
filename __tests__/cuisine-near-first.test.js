@@ -287,7 +287,9 @@ describe('the search route uses it', () => {
   // P2: after widening the list was re-sorted by distance alone, so 3-6 month "fill" places could page ahead of
   // strict new ones found farther out. One comparator now orders the unseen list both times.
   it('the unseen list is ordered by one comparator, before and after widening (recency band before distance)', () => {
-    expect(src).toMatch(/const unseenOrder = \(a, b\) => \{[\s\S]*?_recencyBand === 'fill'[\s\S]*?\};/);
+    // The band must decide the order before distance does; mentioning it is not enough (a mutation that computed the
+    // band and then ignored it survived the first version of this line, 01-12 '26).
+    expect(src).toMatch(/const unseenOrder = \(a, b\) => \{[\s\S]*?_recencyBand === 'fill'[\s\S]*?if \(ba !== bb\) return ba - bb;\s*return \(a\.distanceM \|\| 0\) - \(b\.distanceM \|\| 0\);\s*\};/);
     expect((src.match(/trulyUnseen\.sort\(unseenOrder\)/g) || []).length).toBeGreaterThanOrEqual(2);
     const block = widenBlock();
     expect(block).toMatch(/trulyUnseen\.sort\(unseenOrder\)/);

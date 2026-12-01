@@ -17925,21 +17925,24 @@ async function cacheBotUsername() {
         // fruit stalls". Ranking, not filtering — mis-typed real stalls stay.
         const durianFruitFirst = (specialMode === 'durian');
         const _durianTypeTier = durianFruitFirst ? require('./special-mode').durianTypeTier : null;
+        // v0.62.997, second Codex review of #1942 — one named comparator, so the near-first widening below re-sorts
+        // with the same keys (durian tiers, recency band, then distance) instead of distance alone.
+        const unseenOrder = (a, b) => {
+          if (durianFruitFirst) {
+            const ta = _durianTypeTier(a), tb = _durianTypeTier(b);
+            if (ta !== tb) return ta - tb;
+          }
+          if (durianSoftRating) {
+            const pa = _durianPref(a), pb = _durianPref(b);
+            if (pa !== pb) return pa - pb;
+          }
+          const ba = a._recencyBand === 'fill' ? 1 : 0;
+          const bb = b._recencyBand === 'fill' ? 1 : 0;
+          if (ba !== bb) return ba - bb;
+          return (a.distanceM || 0) - (b.distanceM || 0);
+        };
         if (!skipCacheForShuffle) {
-          trulyUnseen.sort((a, b) => {
-            if (durianFruitFirst) {
-              const ta = _durianTypeTier(a), tb = _durianTypeTier(b);
-              if (ta !== tb) return ta - tb;
-            }
-            if (durianSoftRating) {
-              const pa = _durianPref(a), pb = _durianPref(b);
-              if (pa !== pb) return pa - pb;
-            }
-            const ba = a._recencyBand === 'fill' ? 1 : 0;
-            const bb = b._recencyBand === 'fill' ? 1 : 0;
-            if (ba !== bb) return ba - bb;
-            return (a.distanceM || 0) - (b.distanceM || 0);
-          });
+          trulyUnseen.sort(unseenOrder);
         }
         // v0.61.239 — first-tap page = 5 (a curated taste); follow-up taps
         // 12 (PAGE_SIZE-aligned). Hoisted above the re-fetch so its thinness
@@ -18024,8 +18027,25 @@ async function cacheBotUsername() {
               // Codex P2 on #1942 — the widening stops when the route's 14-second widening budget runs out.
               timeLeftMs: () => 14000 - _elapsed(),
             });
+            const preWiden = new Set(venues);
             for (const v of nr.venues) { venues.push(v); unseenInCriteria.push(v); trulyUnseen.push(v); }
-            if (!skipCacheForShuffle) trulyUnseen.sort((a, b) => (a.distanceM || 0) - (b.distanceM || 0));
+            // Second Codex review of #1942 — with nothing provably new inside the start radius, the "new" rule kept
+            // the established places as a fall-back and raised noProvenNew. Widened places have each passed the
+            // rule (a step with nothing provably new adds nothing), so once widening adds any, the fall-back's
+            // premise no longer holds: the fall-back places go, and so does the "none new nearby" flag.
+            if (filters.newlyOpened && noProvenNew && nr.venues.length) {
+              const dropFallback = (arr) => {
+                const keep = arr.filter((v) => !preWiden.has(v));
+                arr.length = 0;
+                arr.push(...keep);
+              };
+              dropFallback(venues);
+              dropFallback(unseenInCriteria);
+              dropFallback(trulyUnseen);
+              noProvenNew = false;
+              console.log(`[Cuisine-Search] D797 near-first found ${nr.venues.length} provably new; established fall-back dropped`);
+            }
+            if (!skipCacheForShuffle) trulyUnseen.sort(unseenOrder);
             if (nr.widened) {
               nearRadiusM = nr.finalRadiusM;
               nearWidenedToM = nr.finalRadiusM;
